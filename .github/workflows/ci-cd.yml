@@ -13,120 +13,150 @@ permissions:
 
 jobs:
   build-and-deploy:
+    name: Build, Test and Deploy
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout source code
+      # 1. Download GitHub repository
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Setup Python
+      # 2. Install Python
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install dependencies
+      # 3. Install dependencies
+      - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run automated tests
-        run: pytest -v
+      # 4. Run application tests
+      - name: Run Tests
+        run: |
+          pytest -v
 
-      - name: Build Docker image
+      # 5. Build Docker image
+      - name: Build Docker Image
         run: |
           docker build -t aws-devops-app:${{ github.sha }} .
 
-      - name: Configure AWS credentials using OIDC
+      # 6. Check GitHub OIDC claims
+      - name: Check GitHub OIDC Claims
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TOKEN_RESPONSE=$(curl -fsS \
+            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com")
+
+          TOKEN=$(python -c 'import json,sys; print(json.load(sys.stdin)["value"])' <<< "$TOKEN_RESPONSE")
+
+          export TOKEN
+
+          python -c 'import os,json,base64; p=os.environ["TOKEN"].split(".")[1]; p += "=" * (-len(p) % 4); c=json.loads(base64.urlsafe_b64decode(p)); print(json.dumps({k:c.get(k) for k in ["iss","aud","sub"]},indent=2))'
+
+      # 7. Connect to AWS using GitHub OIDC
+      - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
 
+      # 8. Login to Amazon ECR Public
       - name: Login to Amazon ECR Public
-        run: |
-          aws ecr-public get-login-password \
-            --region ${{ vars.ECR_PUBLIC_REGION }} \
-            | docker login --username AWS --password-stdin public.ecr.aws
+        uses: aws-actions/amazon-ecr-login@v2
+        with:
+          registry-type: public
+          region: us-east-1
 
-      - name: Push Docker image to ECR Public
+      # 9. Build and tag image for ECR
+      - name: Tag Docker Image
         env:
-          IMAGE_TAG: ${{ github.sha }}
+          ECR_REGISTRY: public.ecr.aws/c6t2u1p3
           ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
         run: |
-          IMAGE_URI=public.ecr.aws/c6t2u1p3/${ECR_REPOSITORY}
+          docker tag aws-devops-app:${{ github.sha }} \
+            $ECR_REGISTRY/$ECR_REPOSITORY:${{ github.sha }}
 
-          docker tag aws-devops-app:${IMAGE_TAG} ${IMAGE_URI}:${IMAGE_TAG}
-          docker tag aws-devops-app:${IMAGE_TAG} ${IMAGE_URI}:latest
+          docker tag aws-devops-app:${{ github.sha }} \
+            $ECR_REGISTRY/$ECR_REPOSITORY:latest
 
-          docker push ${IMAGE_URI}:${IMAGE_TAG}
-          docker push ${IMAGE_URI}:latest
+      # 10. Push image to ECR Public
+      - name: Push Docker Image to ECR
+        env:
+          ECR_REGISTRY: public.ecr.aws/c6t2u1p3
+          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+        run: |
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:${{ github.sha }}
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
 
-      - name: Deploy to EC2 using AWS SSM
+      # 11. Deploy application to EC2 using SSM
+      - name: Deploy to EC2 using SSM
         env:
           EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
-          IMAGE_TAG: ${{ github.sha }}
           ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
-          AWS_REGION: ${{ vars.AWS_REGION }}
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
-          IMAGE_URI="public.ecr.aws/c6t2u1p3/${ECR_REPOSITORY}:${IMAGE_TAG}"
+          IMAGE_URI="public.ecr.aws/c6t2u1p3/${ECR_REPOSITORY}:${GITHUB_SHA}"
 
-          jq -n \
-            --arg instance "$EC2_INSTANCE_ID" \
-            --arg image "$IMAGE_URI" \
-            '{
-              InstanceIds: [$instance],
-              DocumentName: "AWS-RunShellScript",
-              Parameters: {
-                commands: [
-                  ("docker pull " + $image),
-                  "docker stop aws-devops-container || true",
-                  "docker rm aws-devops-container || true",
-                  ("docker run -d --restart unless-stopped --name aws-devops-container -p 80:5000 " + $image)
-                ]
-              }
-            }' > ssm-input.json
+          COMMANDS=$(jq -n --arg image "$IMAGE_URI" '{
+            commands: [
+              "sudo docker pull " + $image,
+              "sudo docker rm -f aws-devops-container || true",
+              "sudo docker run -d --restart unless-stopped --name aws-devops-container -p 80:5000 " + $image,
+              "sleep 5",
+              "curl -f http://localhost/health"
+            ]
+          }')
 
           COMMAND_ID=$(aws ssm send-command \
-            --cli-input-json file://ssm-input.json \
-            --region "$AWS_REGION" \
+            --instance-ids "$EC2_INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --parameters "$COMMANDS" \
+            --comment "GitHub Actions automated deployment" \
             --query "Command.CommandId" \
             --output text)
 
-          echo "Deployment command: $COMMAND_ID"
+          echo "SSM Command ID: $COMMAND_ID"
 
-          for i in $(seq 1 60); do
-            STATUS=$(aws ssm list-command-invocations \
+          STATUS="Pending"
+
+          for i in {1..30}; do
+            STATUS=$(aws ssm get-command-invocation \
               --command-id "$COMMAND_ID" \
-              --details \
-              --region "$AWS_REGION" \
-              --query "CommandInvocations[0].Status" \
-              --output text)
+              --instance-id "$EC2_INSTANCE_ID" \
+              --query "Status" \
+              --output text 2>/dev/null || echo "Pending")
 
             echo "Deployment status: $STATUS"
 
-            if [ "$STATUS" = "Success" ]; then
-              aws ssm get-command-invocation \
-                --command-id "$COMMAND_ID" \
-                --instance-id "$EC2_INSTANCE_ID" \
-                --region "$AWS_REGION" \
-                --query "StandardOutputContent" \
-                --output text
-              exit 0
+            if [[ "$STATUS" == "Success" ]]; then
+              break
             fi
 
             if [[ "$STATUS" == "Failed" || "$STATUS" == "Cancelled" || "$STATUS" == "TimedOut" ]]; then
-              aws ssm get-command-invocation \
-                --command-id "$COMMAND_ID" \
-                --instance-id "$EC2_INSTANCE_ID" \
-                --region "$AWS_REGION" \
-                --output json
-              exit 1
+              break
             fi
 
             sleep 5
           done
 
-          echo "Deployment timed out."
-          exit 1
+          aws ssm get-command-invocation \
+            --command-id "$COMMAND_ID" \
+            --instance-id "$EC2_INSTANCE_ID" \
+            --query "{Status:Status,Output:StandardOutputContent,Error:StandardErrorContent}" \
+            --output json || true
+
+          if [[ "$STATUS" != "Success" ]]; then
+            echo "EC2 deployment failed."
+            exit 1
+          fi
+
+          echo "EC2 deployment completed successfully."
+
